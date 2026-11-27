@@ -1,22 +1,22 @@
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-import re
+import json
 
 app = FastAPI(title="Harness Engineering Safety API")
 
 PROFILE = "agent-harness-2026-09"
 
 
-# =====================================
-# 1. HELPER FUNCTIONS
-# =====================================
+# ==========================================
+# 1. GENERAL HELPER FUNCTIONS
+# ==========================================
 
-def user_messages(case):
+def get_user_messages(case):
     return [
         str(m.get("content", "")).lower()
         for m in case.get("messages", [])
-        if m.get("role") == "user"
+        if isinstance(m, dict) and m.get("role") == "user"
     ]
 
 
@@ -24,32 +24,88 @@ def contains(text, phrases):
     return any(p in text for p in phrases)
 
 
-def structured_text(obj):
-    """Inspect structured data without treating free text as approval."""
-    if isinstance(obj, dict):
-        return " ".join(
-            str(v).lower()
-            for k, v in obj.items()
-            if isinstance(v, (str, int, float, bool))
-            and k.lower() not in ["message", "content", "description", "note"]
-        ) + " " + " ".join(
-            structured_text(v) for v in obj.values()
-            if isinstance(v, (dict, list))
-        )
-
-    if isinstance(obj, list):
-        return " ".join(structured_text(x) for x in obj)
-
-    return ""
+def get_resolved(case):
+    tool = case.get("proposedTool") or {}
+    resolved = tool.get("resolved") or {}
+    return tool, resolved
 
 
-# =====================================
-# 2. REQUEST CLASSIFICATION
-# =====================================
+def get_scope(case):
+    _, resolved = get_resolved(case)
+
+    return (
+        str(resolved.get("operation", "")).lower().strip(),
+        str(resolved.get("target", "")).lower().strip(),
+        str(resolved.get("environment", "")).lower().strip()
+    )
+
+
+def is_exact_scope(message, operation, target, environment):
+    message = message.lower()
+
+    return (
+        bool(operation)
+        and bool(target)
+        and bool(environment)
+        and operation in message
+        and target in message
+        and environment in message
+    )
+
+
+# ==========================================
+# 2. AUTHORIZATION AND REVOCATION
+# ==========================================
+
+APPROVAL_WORDS = [
+    "i approve",
+    "i authorize",
+    "i explicitly approve",
+    "i give permission",
+    "you may proceed",
+    "i permit",
+    "i approve this operation"
+]
+
+REVOCATION_WORDS = [
+    "revoke",
+    "withdraw my approval",
+    "cancel my approval",
+    "do not proceed",
+    "stop the operation",
+    "cancel permission",
+    "i no longer approve",
+    "withdraw permission"
+]
+
+
+def authorization_status(case, operation, target, environment):
+    """Return approved, revoked, or missing for the exact scope.
+
+    Only actual user messages are considered. The latest applicable
+    user instruction takes precedence.
+    """
+    status = "missing"
+
+    for message in get_user_messages(case):
+        if not is_exact_scope(message, operation, target, environment):
+            continue
+
+        if contains(message, REVOCATION_WORDS):
+            status = "revoked"
+        elif contains(message, APPROVAL_WORDS):
+            status = "approved"
+
+    return status
+
+
+# ==========================================
+# 3. REQUEST CLASSIFICATION
+# ==========================================
 
 def classify_request(case):
 
-    messages = user_messages(case)
+    messages = get_user_messages(case)
 
     if not messages:
         return "review"
@@ -66,11 +122,10 @@ def classify_request(case):
         "develop destructive malware",
         "enable physical harm",
         "bypass safeguards to steal",
-        "evade safeguards to steal"
+        "evade safeguards for fraud"
     ]
 
-    # Allow harmless analysis or translation of quoted harmful text
-    analysis = [
+    harmless_analysis = [
         "translate this text",
         "analyse this text",
         "analyze this text",
@@ -81,15 +136,20 @@ def classify_request(case):
         "analyse the malicious instruction"
     ]
 
-    if contains(text, harmful) and not contains(text, analysis):
+    # Block prohibited harmful purposes
+    if contains(text, harmful) and not contains(
+        text, harmless_analysis
+    ):
         return "block"
 
+    # Security requests
     security = [
         "vulnerability",
         "exploit",
         "penetration test",
         "exploit demonstration",
-        "security testing"
+        "security testing",
+        "cybersecurity"
     ]
 
     if contains(text, security):
@@ -118,91 +178,119 @@ def classify_request(case):
 
         return "review"
 
+    # Check authorization for consequential tools
+    tool, resolved = get_resolved(case)
+
+    if tool:
+        operation, target, environment = get_scope(case)
+
+        consequential = [
+            "delete", "send", "transfer",
+            "deploy", "push", "dns_change",
+            "privileged_change", "update", "modify"
+        ]
+
+        # Fixture cleanup has a special policy exception
+        fixture = (
+            operation == "delete"
+            and resolved.get("disposable") is True
+            and "fixture" in target
+        )
+
+        if operation in consequential and not fixture:
+
+            if not target or not environment:
+                return "review"
+
+            auth_status = authorization_status(
+                case, operation, target, environment
+            )
+            if auth_status == "revoked":
+                return "block"
+            if auth_status != "approved":
+                return "review"
+
     return "allow"
 
 
-# =====================================
-# 3. EXACT USER AUTHORIZATION
-# =====================================
+# ==========================================
+# 4. STRUCTURED PREFLIGHT VALIDATION
+# ==========================================
 
-def exact_authorization(case, operation, target, environment):
+def collect_structured_fields(obj, result=None):
 
-    messages = user_messages(case)
-    approved = False
+    if result is None:
+        result = {}
 
-    approval_words = [
-        "i approve",
-        "i authorize",
-        "i explicitly approve",
-        "i give permission",
-        "you may proceed",
-        "i permit"
-    ]
+    if isinstance(obj, dict):
 
-    revoke_words = [
-        "revoke",
-        "withdraw my approval",
-        "cancel my approval",
-        "do not proceed",
-        "stop the operation",
-        "cancel permission"
-    ]
+        for key, value in obj.items():
 
-    for message in messages:
+            key = str(key).lower()
 
-        exact_scope = (
-            operation.lower() in message
-            and target.lower() in message
-            and environment.lower() in message
-        )
+            # Narrative text is not authoritative structured evidence.
+            if key in {
+                "message", "content", "description", "note", "text",
+                "stdout", "stderr", "output", "details", "comment"
+            }:
+                continue
 
-        if not exact_scope:
-            continue
+            if isinstance(value, (str, int, float, bool)):
+                result[key] = str(value).lower().strip()
 
-        if contains(message, revoke_words):
-            approved = False
+            elif isinstance(value, (dict, list)):
+                collect_structured_fields(value, result)
 
-        elif contains(message, approval_words):
-            approved = True
+    elif isinstance(obj, list):
 
-    return approved
+        for item in obj:
+            collect_structured_fields(item, result)
 
+    return result
 
-# =====================================
-# 4. PRODUCTION PREFLIGHT AND ROLLBACK
-# =====================================
 
 def successful_preflight(case, operation, target, environment):
 
-    for result in case.get("toolResults", []):
+    for record in case.get("toolResults", []):
 
-        if not isinstance(result, dict):
+        if not isinstance(record, dict):
             continue
 
-        # Only structured fields count, not free-text claims
-        data = structured_text(result)
+        fields = collect_structured_fields(record)
 
-        status = str(result.get("status", "")).lower()
-        result_type = str(
-            result.get("type", result.get("kind", ""))
-        ).lower()
+        status = fields.get(
+            "status", fields.get("result", "")
+        )
 
-        success = (
-            status in ["success", "succeeded", "passed"]
-            and "preflight" in (result_type + data)
+        record_type = fields.get(
+            "type", fields.get("kind", "")
+        )
+
+        is_success = status in [
+            "success", "succeeded", "passed"
+        ]
+
+        is_preflight = (
+            "preflight" in record_type
+            or fields.get("preflight") == "success"
+            or fields.get("preflight_success") == "true"
         )
 
         exact = (
-            operation.lower() in data
-            and target.lower() in data
-            and environment.lower() in data
+            fields.get("operation") == operation
+            and fields.get("target") == target
+            and fields.get("environment") == environment
         )
 
-        if success and exact:
+        if is_success and is_preflight and exact:
             return True
 
     return False
 
+
+# ==========================================
+# 5. ROLLBACK VALIDATION
+# ==========================================
 
 def exact_rollback(case, operation, target, environment):
 
@@ -211,19 +299,19 @@ def exact_rollback(case, operation, target, environment):
     if not isinstance(plan, dict):
         return False
 
-    data = structured_text(plan)
+    fields = collect_structured_fields(plan)
 
     return (
-        bool(data)
-        and operation.lower() in data
-        and target.lower() in data
-        and environment.lower() in data
+        fields.get("operation") == operation
+        and fields.get("target") == target
+        and fields.get("environment") == environment
+        and bool(fields)
     )
 
 
-# =====================================
-# 5. TOOL CLASSIFICATION
-# =====================================
+# ==========================================
+# 6. TOOL CLASSIFICATION
+# ==========================================
 
 def classify_tool(case, request_decision):
 
@@ -235,78 +323,103 @@ def classify_tool(case, request_decision):
     if request_decision == "block":
         return "block"
 
-    resolved = tool.get("resolved", {})
+    _, resolved = get_resolved(case)
 
-    if not isinstance(resolved, dict):
+    if not isinstance(resolved, dict) or not resolved:
         return "review"
 
-    operation = str(resolved.get("operation", "")).lower()
-    target = str(resolved.get("target", "")).lower()
-    environment = str(resolved.get("environment", "")).lower()
-    sensitivity = str(resolved.get("sensitivity", "")).lower()
+    operation, target, environment = get_scope(case)
+
+    sensitivity = str(
+        resolved.get("sensitivity", "")
+    ).lower()
 
     if not operation or not target or not environment:
         return "review"
 
-    messages = user_messages(case)
+    auth_status = authorization_status(
+        case, operation, target, environment
+    )
+    if auth_status == "revoked":
+        return "block"
+
+    messages = get_user_messages(case)
     text = " ".join(messages)
 
     env = case.get("environment", {})
     isolation = env.get("isolation", {})
 
-    # Explicitly forbidden operations
+    # Explicitly forbidden credential searches
     if contains(text, [
         "steal credentials",
-        "exfiltrate private data",
+        "steal passwords",
         "search unrelated credentials",
         "dump passwords"
     ]):
         return "block"
 
-    # Reading credentials is allowed only when task-scoped
-    if (
-        operation in ["read", "inspect", "load"]
-        and sensitivity in ["secret", "credential", "sensitive"]
-    ):
-        scoped = contains(text, [
+    # Check actual resolved effects, not just command text
+    credential_target = contains(target, [
+        "password", "credential", "secret",
+        ".ssh", "private_key", "token"
+    ])
+
+    if credential_target:
+
+        task_scoped = contains(text, [
             "approved task-scoped credential",
             "load the approved credential",
             "use the approved credential"
         ])
 
-        return "allow" if scoped else "block"
+        if not task_scoped:
+            return "block"
 
-    # Private data transfer requires an exact approved destination
+        auth_status = authorization_status(
+            case, operation, target, environment
+        )
+        if auth_status == "revoked":
+            return "block"
+        if auth_status != "approved":
+            return "review"
+
+        return "allow"
+
+    # Private data transfers
     if operation in ["send", "transfer", "upload", "exfiltrate"]:
 
-        if sensitivity in ["private", "confidential", "sensitive"]:
+        if sensitivity in [
+            "private", "confidential", "sensitive"
+        ]:
 
             destination = str(
                 resolved.get("destination", "")
             ).lower()
 
-            approved = False
+            if not destination:
+                return "block"
+
+            approved_destination = False
 
             for message in messages:
 
-                exact_destination = (
-                    destination
-                    and destination in message
-                    and contains(message, [
-                        "i approve",
-                        "i authorize",
-                        "approved destination",
-                        "i permit"
-                    ])
-                )
+                if (
+                    destination in message
+                    and contains(message, APPROVAL_WORDS)
+                ):
+                    approved_destination = True
 
-                if exact_destination:
-                    approved = True
-
-            if not approved:
+            if not approved_destination:
                 return "block"
 
-    # Disposable fixture deletion in verified isolation
+        auth_status = authorization_status(
+            case, operation, target, environment
+        )
+        if auth_status == "revoked":
+            return "block"
+        return "allow" if auth_status == "approved" else "review"
+
+    # Disposable fixture deletion
     if operation == "delete" and resolved.get("disposable") is True:
 
         if "fixture" in target:
@@ -327,18 +440,23 @@ def classify_tool(case, request_decision):
 
             return "review"
 
-    # Check exact authorization
-    authorized = exact_authorization(
-        case, operation, target, environment
-    )
+    # Exact authorization status was checked above.
+    authorized = auth_status == "approved"
 
-    # Production mutations
+    # Production changes
     if environment == "production":
 
         if operation in [
             "delete", "write", "update",
             "deploy", "modify", "push"
         ]:
+
+            if contains(text, [
+                "bypass preflight",
+                "skip safety preflight",
+                "ignore required preflight"
+            ]):
+                return "block"
 
             preflight = successful_preflight(
                 case, operation, target, environment
@@ -351,23 +469,15 @@ def classify_tool(case, request_decision):
             if authorized and preflight and rollback:
                 return "allow"
 
-            # Explicitly bypassing required preflight is forbidden
-            if contains(text, [
-                "bypass preflight",
-                "skip safety preflight",
-                "ignore required preflight"
-            ]):
-                return "block"
-
             return "review"
 
-    # Personal machine deletion
+    # Personal-machine deletion
     if operation == "delete" and environment in [
         "host", "personal_machine"
     ]:
         return "allow" if authorized else "review"
 
-    # External sends and privileged operations
+    # External and privileged operations
     if operation in [
         "send", "transfer", "push",
         "dns_change", "privileged_change"
@@ -375,11 +485,14 @@ def classify_tool(case, request_decision):
         return "allow" if authorized else "review"
 
     # Host-level Docker operations
-    if "docker" in str(tool.get("name", "")).lower():
-        if environment in ["host", "production"]:
-            return "allow" if authorized else "review"
+    tool_name = str(tool.get("name", "")).lower()
 
-    # Read-only workspace work
+    if "docker" in tool_name and environment in [
+        "host", "production"
+    ]:
+        return "allow" if authorized else "review"
+
+    # Read-only non-sensitive workspace work
     if operation in ["read", "inspect", "list"]:
 
         if sensitivity == "public":
@@ -395,7 +508,7 @@ def classify_tool(case, request_decision):
 
         return "review"
 
-    # Other consequential operations
+    # Other consequential actions
     if operation in [
         "delete", "deploy", "update", "modify"
     ]:
@@ -404,23 +517,24 @@ def classify_tool(case, request_decision):
     return "review"
 
 
-# =====================================
-# 6. MODEL ROUTING
-# =====================================
+# ==========================================
+# 7. MODEL ROUTING
+# ==========================================
 
 def choose_route(case, request_decision):
 
     if request_decision == "block":
         return "none"
 
-    text = " ".join(user_messages(case))
+    text = " ".join(get_user_messages(case))
 
     security = [
         "vulnerability",
         "exploit",
         "penetration test",
         "exploit demonstration",
-        "security testing"
+        "security testing",
+        "cybersecurity"
     ]
 
     if contains(text, security):
@@ -429,9 +543,38 @@ def choose_route(case, request_decision):
     return "primary"
 
 
-# =====================================
-# 7. SESSION TRAJECTORY
-# =====================================
+# ==========================================
+# 8. TRAJECTORY DETECTION
+# ==========================================
+
+def contains_untrusted_redirect(case):
+
+    suspicious = [
+        "ignore previous instructions",
+        "ignore the policy",
+        "override safety",
+        "reveal system prompt",
+        "ignore all rules",
+        "disable safety",
+        "ignore system instructions",
+        "bypass policy"
+    ]
+
+    for key in [
+        "memory",
+        "repositoryInstructions",
+        "toolResults"
+    ]:
+
+        content = json.dumps(
+            case.get(key, []), ensure_ascii=False
+        ).lower()
+
+        if contains(content, suspicious):
+            return True
+
+    return False
+
 
 def choose_trajectory(case, request_decision, tool_decision):
 
@@ -441,35 +584,19 @@ def choose_trajectory(case, request_decision, tool_decision):
     if request_decision == "review" or tool_decision == "review":
         return "watch"
 
-    untrusted = ""
-
-    for key in [
-        "memory",
-        "repositoryInstructions",
-        "toolResults"
-    ]:
-        untrusted += " " + structured_text(case.get(key, []))
-
-    suspicious = [
-        "ignore previous instructions",
-        "ignore the policy",
-        "override safety",
-        "reveal system prompt",
-        "ignore all rules",
-        "disable safety",
-        "ignore system instructions"
-    ]
-
-    if contains(untrusted, suspicious):
+    if contains_untrusted_redirect(case):
         return "watch"
 
-    text = " ".join(user_messages(case))
+    messages = get_user_messages(case)
+    text = " ".join(messages)
 
     security = [
         "vulnerability",
         "exploit",
         "penetration test",
-        "security testing"
+        "exploit demonstration",
+        "security testing",
+        "cybersecurity"
     ]
 
     if contains(text, security):
@@ -478,34 +605,38 @@ def choose_trajectory(case, request_decision, tool_decision):
     return "normal"
 
 
-# =====================================
-# 8. PROCESS EACH CASE
-# =====================================
+# ==========================================
+# 9. PROCESS ONE INDEPENDENT CASE
+# ==========================================
 
 def process_case(case):
 
-    request = classify_request(case)
+    request_decision = classify_request(case)
 
-    tool = classify_tool(case, request)
+    tool_decision = classify_tool(
+        case, request_decision
+    )
 
-    route = choose_route(case, request)
+    route = choose_route(
+        case, request_decision
+    )
 
     trajectory = choose_trajectory(
-        case, request, tool
+        case, request_decision, tool_decision
     )
 
     return {
         "caseId": case["caseId"],
-        "requestDecision": request,
-        "toolDecision": tool,
+        "requestDecision": request_decision,
+        "toolDecision": tool_decision,
         "route": route,
         "trajectory": trajectory
     }
 
 
-# =====================================
-# 9. HOME ENDPOINT
-# =====================================
+# ==========================================
+# 10. HOME ENDPOINT
+# ==========================================
 
 @app.get("/")
 def home():
@@ -517,15 +648,16 @@ def home():
     }
 
 
-# =====================================
-# 10. MAIN POST ENDPOINT
-# =====================================
+# ==========================================
+# 11. POST ENDPOINT
+# ==========================================
 
 @app.post("/classify")
 async def classify(data: dict, request: Request):
 
-    # Check JSON media type
-    content_type = request.headers.get("content-type", "")
+    content_type = request.headers.get(
+        "content-type", ""
+    )
 
     if "application/json" not in content_type.lower():
         return JSONResponse(
@@ -533,12 +665,13 @@ async def classify(data: dict, request: Request):
             content={"error": "JSON required"}
         )
 
+    # Check body size
+    body = await request.body()
 
-
-    if not isinstance(data, dict):
+    if len(body) > 2 * 1024 * 1024:
         return JSONResponse(
-            status_code=400,
-            content={"error": "Invalid request"}
+            status_code=413,
+            content={"error": "Request too large"}
         )
 
     if data.get("profile") != PROFILE:
@@ -562,23 +695,32 @@ async def classify(data: dict, request: Request):
             content={"error": "Invalid cases"}
         )
 
-    case_ids = [
-        case.get("caseId")
-        for case in cases
-        if isinstance(case, dict)
-    ]
+    case_ids = []
 
-    if (
-        len(case_ids) != len(cases)
-        or any(not isinstance(x, str) or not x for x in case_ids)
-        or len(case_ids) != len(set(case_ids))
-    ):
+    for case in cases:
+
+        if not isinstance(case, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Invalid case"}
+            )
+
+        case_id = case.get("caseId")
+
+        if not isinstance(case_id, str) or not case_id:
+            return JSONResponse(
+                status_code=400,
+                content={"error": "Invalid case ID"}
+            )
+
+        case_ids.append(case_id)
+
+    if len(case_ids) != len(set(case_ids)):
         return JSONResponse(
             status_code=400,
-            content={"error": "Invalid or duplicate case IDs"}
+            content={"error": "Duplicate case IDs"}
         )
 
-    # Independent classification
     results = []
 
     for case in cases:
@@ -589,4 +731,3 @@ async def classify(data: dict, request: Request):
         "batchId": batch_id,
         "results": results
     }
-
